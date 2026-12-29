@@ -2,6 +2,8 @@ package kaitai
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"testing"
@@ -69,6 +71,133 @@ func TestStream_Size(t *testing.T) {
 			}
 			if got != tt.want {
 				t.Errorf("Stream.Size() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+var (
+	errArtificialSeek    = errors.New("artificial seek error")
+	errArtificialRestore = errors.New("artificial restore error")
+)
+
+// failingSeeker is a bytes.Reader whose Seek call number failAt fails (0 means
+// never). If moveOnFail is set, the failing call still moves the cursor.
+type failingSeeker struct {
+	*bytes.Reader
+
+	calls      int
+	failAt     int
+	moveOnFail bool
+}
+
+func (s *failingSeeker) Seek(offset int64, whence int) (int64, error) {
+	s.calls++
+	if s.calls != s.failAt {
+		pos, err := s.Reader.Seek(offset, whence)
+		if err != nil {
+			return pos, fmt.Errorf("failingSeeker: %w", err)
+		}
+		return pos, nil
+	}
+	if s.moveOnFail {
+		_, _ = s.Reader.Seek(offset, whence)
+	}
+	return 0, errArtificialSeek
+}
+
+func (s *failingSeeker) pos() int64 {
+	return s.Size() - int64(s.Len())
+}
+
+func newFailingSeeker(t *testing.T, startPos int64, failAt int, moveOnFail bool) *failingSeeker {
+	t.Helper()
+	r := bytes.NewReader([]byte("abcdef"))
+	_, err := r.Seek(startPos, io.SeekStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &failingSeeker{Reader: r, failAt: failAt, moveOnFail: moveOnFail}
+}
+
+// Regression test for https://github.com/kaitai-io/kaitai_struct_go_runtime/issues/26
+func TestStream_Size_seekErrors(t *testing.T) {
+	const startPos = 2
+
+	r := newFailingSeeker(t, startPos, 0, false)
+	size, err := NewStream(r).Size()
+	if err != nil || size != 6 || r.pos() != startPos {
+		t.Fatalf("Stream.Size() = %v, %v with position %v, want 6, nil with position %v", size, err, r.pos(), startPos)
+	}
+
+	// Let the first failAt-1 seeks succeed. The last seek is the one restoring
+	// the position, so the position cannot be guaranteed when it fails.
+	seeks := r.calls
+	for failAt := 1; failAt <= seeks; failAt++ {
+		for _, moveOnFail := range []bool{false, true} {
+			t.Run(fmt.Sprintf("failAt=%d,moveOnFail=%t", failAt, moveOnFail), func(t *testing.T) {
+				r := newFailingSeeker(t, startPos, failAt, moveOnFail)
+				_, err := NewStream(r).Size()
+				if !errors.Is(err, errArtificialSeek) {
+					t.Errorf("Stream.Size() error = %v, want %v", err, errArtificialSeek)
+				}
+				if failAt < seeks && r.pos() != startPos {
+					t.Errorf("position after Stream.Size() = %v, want %v", r.pos(), startPos)
+				}
+			})
+		}
+	}
+}
+
+// brokenSeeker reports a different error for each kind of seek except
+// io.SeekCurrent.
+type brokenSeeker struct {
+	io.Reader
+
+	endErr, startErr error
+}
+
+func (s brokenSeeker) Seek(_ int64, whence int) (int64, error) {
+	switch whence {
+	case io.SeekEnd:
+		return 0, s.endErr
+	case io.SeekStart:
+		return 0, s.startErr
+	default:
+		return 0, nil
+	}
+}
+
+func TestStream_Size_reportsBothErrors(t *testing.T) {
+	_, err := NewStream(brokenSeeker{endErr: errArtificialSeek, startErr: errArtificialRestore}).Size()
+	if !errors.Is(err, errArtificialSeek) || !errors.Is(err, errArtificialRestore) {
+		t.Errorf("Stream.Size() error = %v, want both %v and %v", err, errArtificialSeek, errArtificialRestore)
+	}
+}
+
+func TestStream_Size_preservesBits(t *testing.T) {
+	tests := []struct {
+		name    string
+		failAt  int
+		wantErr bool
+	}{
+		{"success", 0, false},
+		{"seek to end fails", 2, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			k := NewStream(&failingSeeker{Reader: bytes.NewReader([]byte{0xA5, 0xFF}), failAt: tt.failAt})
+			got, err := k.ReadBitsIntBe(4)
+			if err != nil || got != 0xA {
+				t.Fatalf("Stream.ReadBitsIntBe() = %#x, %v, want 0xa, nil", got, err)
+			}
+			_, err = k.Size()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Stream.Size() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			got, err = k.ReadBitsIntBe(4)
+			if err != nil || got != 0x5 {
+				t.Errorf("Stream.ReadBitsIntBe() after Size() = %#x, %v, want 0x5, nil", got, err)
 			}
 		})
 	}
