@@ -80,22 +80,20 @@ func (k *Stream) Size() (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	// Seek to the end of the File object
-	_, err = k.ReadSeeker.Seek(0, io.SeekEnd)
+	// Seek to the end of the File object. The resulting position is equal to
+	// the full length.
+	fullSize, err := k.ReadSeeker.Seek(0, io.SeekEnd)
 	if err != nil {
-		return 0, fmt.Errorf("Size: error seeking to end of the stream: %w", err)
+		fullSize = 0
+		err = fmt.Errorf("Size: error seeking to end of the stream: %w", err)
 	}
-	// Remember position, which is equal to the full length
-	fullSize, err := k.Pos()
-	if err != nil {
-		return fullSize, err
+	// Seek back to the current position, even if seeking to the end failed. Use
+	// the underlying ReadSeeker, because k.Seek would discard buffered bits.
+	_, seekErr := k.ReadSeeker.Seek(curPos, io.SeekStart)
+	if seekErr != nil {
+		err = errors.Join(err, fmt.Errorf("Size: error seeking back to current position: %w", seekErr))
 	}
-	// Seek back to the current position
-	_, err = k.ReadSeeker.Seek(curPos, io.SeekStart)
-	if err != nil {
-		return fullSize, fmt.Errorf("Size: error seeking back to current position: %w", err)
-	}
-	return fullSize, nil
+	return fullSize, err
 }
 
 // Pos returns the current position of the stream.
